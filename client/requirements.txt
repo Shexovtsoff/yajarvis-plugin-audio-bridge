@@ -1,0 +1,6 @@
+websockets>=12
+sounddevice>=0.4.6
+numpy>=1.24
+requests>=2.31
+fastapi>=0.115
+uvicorn>=0.30

@@ -1,4 +1,4 @@
-# Протокол WebSocket плагина `audio-bridge` (`v0.4.1`)
+# Протокол WebSocket плагина `audio-bridge` (`v0.1.0`)
 
 Спецификация для реализации клиентов виртуальной колонки (браузер, Python, мобильное приложение, ESP32-S3 и т.д.).
 
@@ -11,7 +11,7 @@
   {
     "ok": true,
     "plugin": "audio-bridge",
-    "version": "0.4.1",
+    "version": "0.1.0",
     "port": 8095,
     "bridge_connected": true,
     "connected_nodes": 1,

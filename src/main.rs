@@ -54,7 +54,16 @@ impl AudioBridgePlugin {
                 if *rx.borrow() {
                     break;
                 }
-                match host.audio_bridge_open().await {
+                let open_res = host
+                    .call("audio.bridge.open", Value::Null, std::time::Duration::from_secs(5))
+                    .await
+                    .and_then(|reply| {
+                        reply["socket"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| "Ядро не вернуло путь сокета аудиомоста".into())
+                    });
+                match open_res {
                     Ok(sock_path) => {
                         bridge_io::run_core_bridge(hub.clone(), sock_path, rx.clone()).await;
                         break;
@@ -269,7 +278,9 @@ impl Plugin for AudioBridgePlugin {
         }
         let host = self.host.clone();
         tokio::spawn(async move {
-            let _ = host.audio_bridge_close().await;
+            let _ = host
+                .call("audio.bridge.close", Value::Null, std::time::Duration::from_secs(5))
+                .await;
         });
     }
 }

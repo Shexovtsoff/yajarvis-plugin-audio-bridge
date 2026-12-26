@@ -2497,7 +2497,7 @@ registerProcessor('jarvis-mic-processor', JarvisMicProcessor);
         const allActive = Boolean(snap.all_active);
         const list = Array.isArray(snap.outputs) ? snap.outputs : [];
         const phys = list.filter((x) => x.group !== "virtual");
-        const virt = list.filter((x) => x.group === "virtual");
+        const virt = list.filter((x) => x.group === "virtual" && x.online);
         const housePeers = phys.filter((x) => x.kind === "house");
         const onlinePeers = housePeers.filter((x) => x.online);
         const isFollower = Boolean(snap.is_follower);

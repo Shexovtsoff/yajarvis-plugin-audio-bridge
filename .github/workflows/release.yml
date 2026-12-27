@@ -41,7 +41,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-musl
+          targets: aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf
+
+      - name: Set up Zig for cross-compilation
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild --locked
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -52,23 +60,30 @@ jobs:
         working-directory: plugin
         run: cargo test --locked
 
-      - name: Build static ARM64 binary
-        working-directory: plugin
-        env:
-          RUSTFLAGS: "-C link-self-contained=yes -C linker-flavor=ld.lld -C linker=rust-lld"
-        run: cargo build --locked --release --target aarch64-unknown-linux-musl
-
-      - name: Package jarvis-plugin-arm64.zip and SHA256SUMS
+      - name: Build arm64 & armv7 packages and SHA256SUMS
         working-directory: plugin
         shell: bash
         run: |
+          BIN="$(jq -r '.main' plugin.json)"
           mkdir -p dist
-          cp target/aarch64-unknown-linux-musl/release/plugin dist/plugin
-          file dist/plugin
-          file dist/plugin | grep -q "ARM aarch64"
-          cp plugin.json dist/plugin.json
-          (cd dist && zip -9 jarvis-plugin-arm64.zip plugin plugin.json)
-          (cd dist && sha256sum jarvis-plugin-arm64.zip > SHA256SUMS)
+          rm -f dist/jarvis-plugin-*.zip dist/SHA256SUMS
+          pack() {
+            local target="$1"
+            local arch="$2"
+            local sig="$3"
+            cargo zigbuild --locked --release --target "$target"
+            rm -rf "dist/$arch"
+            mkdir -p "dist/$arch"
+            cp "target/$target/release/$BIN" "dist/$arch/$BIN"
+            file "dist/$arch/$BIN"
+            file "dist/$arch/$BIN" | grep -q "$sig"
+            jq --arg a "$arch" '.arch = $a' plugin.json > "dist/$arch/plugin.json"
+            jq -e --arg a "$arch" '.kind == "rust" and .api == 2 and .arch == $a' "dist/$arch/plugin.json" >/dev/null
+            (cd "dist/$arch" && zip -9 "../jarvis-plugin-$arch.zip" "$BIN" plugin.json)
+          }
+          pack aarch64-unknown-linux-musl arm64 "ARM aarch64"
+          pack armv7-unknown-linux-musleabihf armv7 "ARM,"
+          (cd dist && sha256sum jarvis-plugin-arm64.zip jarvis-plugin-armv7.zip > SHA256SUMS)
           cat dist/SHA256SUMS
 
       - name: Publish GitHub Release
@@ -79,9 +94,9 @@ jobs:
         shell: bash
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/jarvis-plugin-arm64.zip dist/SHA256SUMS --clobber
+            gh release upload "$GITHUB_REF_NAME" dist/jarvis-plugin-arm64.zip dist/jarvis-plugin-armv7.zip dist/SHA256SUMS --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/jarvis-plugin-arm64.zip dist/SHA256SUMS \
+            gh release create "$GITHUB_REF_NAME" dist/jarvis-plugin-arm64.zip dist/jarvis-plugin-armv7.zip dist/SHA256SUMS \
               --title "audio-bridge $GITHUB_REF_NAME" \
               --generate-notes
           fi

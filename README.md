@@ -1,10 +1,10 @@
 # YaJarvis Audio Bridge (`audio-bridge`)
 
-Плагин **«Аудиомост»** для [YaJarvis](https://github.com/newfpv/YaJarvis) (API v2, `kind: "rust"`, `arch: "arm64"`).  
+Плагин **«Аудиомост»** для [YaJarvis](https://github.com/newfpv/YaJarvis).  
 Позволяет подключать по локальной сети виртуальные колонки и удалённые микрофоны (ПК, ноутбук, браузер — и потенциально ESP/другие клиенты), объединяя их с физическими колонками, стереопарой и мультирумом в одном интерфейсе.
 
 > [!IMPORTANT]
-> Плагин использует опциональный изолированный транспорт ядра `audio.bridge` (API v2). Работает без модификации конфигурации ядра и не влияет на работу YaJarvis, если плагин не установлен или отключён.
+> Плагин работает через изолированный канал ядра без изменения его настроек и не влияет на работу YaJarvis, если отключён или не установлен.
 
 ## Возможности
 
@@ -22,7 +22,7 @@
 
 ```text
 .
-├── plugin.json          # Манифест плагина (api: 2, provides: ["audio_bridge"], permissions: ["audio.bridge"])
+├── plugin.json          # Манифест плагина
 ├── PROTOCOL.md          # Полная спецификация WebSocket-протокола, байтов PCM и команд
 ├── Cargo.toml           # Зависимости Rust-плагина
 ├── Cargo.lock
@@ -90,19 +90,21 @@
 В настройках панели укажите IP колонки, порт (`8095`) и ключ доступа, созданный в **Плагины → Аудиомост**. Имя узла подтягивается автоматически с колонки.  
 Локальный файл с ключом (`client/node_config.json`) не хранится в git.
 
-## Сборка плагина (arm64)
+## Сборка плагина
 
-В `Cargo.toml` зависимость `jarvis-plugin-sdk` временно указана по относительному пути `../YaJarvis/jarvis/plugin-sdk` (до слияния изменений API `audio.bridge` в upstream).
+В `Cargo.toml` зависимость `jarvis-plugin-sdk` временно указана по относительному пути `../YaJarvis/jarvis/plugin-sdk` (до слияния изменений `audio.bridge` в upstream).
+
+Сборка релизных архивов выполняется для обеих платформ — `arm64` (`jarvis-plugin-arm64.zip`) и `armv7` (`jarvis-plugin-armv7.zip`):
 
 ```sh
 cargo test --locked
-cargo build --locked --release --target aarch64-unknown-linux-musl
+cargo zigbuild --locked --release --target aarch64-unknown-linux-musl
+cargo zigbuild --locked --release --target armv7-unknown-linux-musleabihf
 ```
 
 ## Безопасность
 
-- Плагин работает в песочнице Rust-плагинов API v2 и требует явного объявления `provides: ["audio_bridge"]` и `permissions: ["audio.bridge"]`.
-- Не имеет доступа к `settings.json`, `plugins.json` и ключам ядра.
+- Плагин работает в песочнице и не имеет доступа к `settings.json`, `plugins.json` и ключам ядра.
 - Токены виртуальных колонок проверяются в константном времени по `SHA-256`; по умолчанию разрешена только локальная сеть (`lan_only: true`).
 - Потоковая передача микрофона не активирует диалог по шуму — только по явному сигналу активации.
 

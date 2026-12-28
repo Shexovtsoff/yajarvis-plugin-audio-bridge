@@ -348,8 +348,8 @@ impl CueRoute {
         match raw.trim().to_lowercase().as_str() {
             "follow" | "voice" | "auto" | "как голос" | "вслед за диалогом" => Some(Self::FollowVoice),
             "station" | "local" | "только на колонке" | "на колонке" => Some(Self::Station),
-            "all" | "both" | "на всех устройствах" | "везде" | "на всех" => Some(Self::All),
-            "remote" | "nodes" | "только на подключённых" | "только на подключенных" => Some(Self::Remote),
+            "all" | "both" | "на всех устройствах" | "везде" | "на всех" | "колонка + виртуальные" | "колонка и виртуальные" | "колонка плюс виртуальные" => Some(Self::All),
+            "remote" | "nodes" | "только на подключённых" | "только на подключенных" | "только виртуальные" => Some(Self::Remote),
             _ => None,
         }
     }
@@ -2156,6 +2156,8 @@ mod tests {
         assert_eq!(CueRoute::parse("Вслед за диалогом"), Some(CueRoute::FollowVoice));
         assert_eq!(CueRoute::parse("Как голос"), Some(CueRoute::FollowVoice));
         assert_eq!(CueRoute::parse("Только на колонке"), Some(CueRoute::Station));
+        assert_eq!(CueRoute::parse("Колонка + виртуальные"), Some(CueRoute::All));
+        assert_eq!(CueRoute::parse("Только виртуальные"), Some(CueRoute::Remote));
         assert_eq!(CueRoute::parse("На всех устройствах"), Some(CueRoute::All));
         assert_eq!(CueRoute::parse("Только на подключённых"), Some(CueRoute::Remote));
 

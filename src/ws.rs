@@ -126,7 +126,7 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>, port
         let body = json!({
             "ok": true,
             "plugin": "audio-bridge",
-            "version": "0.1.0",
+            "version": env!("CARGO_PKG_VERSION"),
             "port": port,
             "bridge_connected": hub.bridge_connected.load(Ordering::Acquire),
             "connected_nodes": hub.connected_count(),

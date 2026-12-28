@@ -15,13 +15,15 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 pub const HEADER_LEN: usize = 8;
+pub const TS_HEADER_LEN: usize = 16;
+pub const FLAG_TIMESTAMPED: u8 = 0x02;
 pub const MAX_FRAME_PAYLOAD: usize = 32768;
 pub const MAX_WIRE_LEN: usize = 65536;
 const MAX_NODES: usize = 16;
 const PEER_QUEUE_CAP: usize = 96;
 const MIC_ORIGIN_TTL: Duration = Duration::from_millis(4000);
 
-fn apply_mic_gain_db(pcm: &mut [u8], db: i32) {
+fn apply_gain_db(pcm: &mut [u8], db: i32) {
     if db == 0 || pcm.len() < 2 {
         return;
     }
@@ -41,6 +43,18 @@ fn apply_mic_gain_db(pcm: &mut [u8], db: i32) {
         chunk[0] = b[0];
         chunk[1] = b[1];
     }
+}
+
+fn audio_frame_header_len(frame: &[u8]) -> Option<usize> {
+    if frame.len() < HEADER_LEN {
+        return None;
+    }
+    let hlen = if (frame[1] & FLAG_TIMESTAMPED) != 0 {
+        TS_HEADER_LEN
+    } else {
+        HEADER_LEN
+    };
+    (frame.len() > hlen).then_some(hlen)
 }
 
 #[allow(dead_code)]
@@ -237,10 +251,6 @@ impl MusicSelection {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeConfig {
     pub id: String,
@@ -255,10 +265,8 @@ pub struct NodeConfig {
     pub delay_ms: i32,
     #[serde(default)]
     pub mic_gain_db: i32,
-    #[serde(default = "default_true")]
-    pub route_on_play: bool,
-    #[serde(default = "default_true")]
-    pub route_on_trigger: bool,
+    #[serde(default)]
+    pub gain_db: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -317,6 +325,45 @@ pub struct NodeView {
     pub peer_ip: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StreamKind {
+    #[default]
+    Voice,
+    Cue,
+    Music,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CueRoute {
+    #[default]
+    FollowVoice,
+    Station,
+    All,
+    Remote,
+}
+
+impl CueRoute {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "follow" | "voice" | "auto" | "как голос" | "вслед за диалогом" => Some(Self::FollowVoice),
+            "station" | "local" | "только на колонке" | "на колонке" => Some(Self::Station),
+            "all" | "both" | "на всех устройствах" | "везде" | "на всех" => Some(Self::All),
+            "remote" | "nodes" | "только на подключённых" | "только на подключенных" => Some(Self::Remote),
+            _ => None,
+        }
+    }
+
+    pub fn to_target(self) -> Option<OutputTarget> {
+        match self {
+            Self::FollowVoice => None,
+            Self::Station => Some(OutputTarget::Station),
+            Self::All => Some(OutputTarget::All),
+            Self::Remote => Some(OutputTarget::Remote),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PluginSettings {
     pub ws_port: u16,
@@ -324,6 +371,7 @@ pub struct PluginSettings {
     pub sync_buffer_ms: u16,
     pub mic_mode_default: MicMode,
     pub voice_route_default: OutputTarget,
+    pub cue_route: CueRoute,
     pub music_route: OutputTarget,
 }
 
@@ -335,6 +383,7 @@ impl Default for PluginSettings {
             sync_buffer_ms: 260,
             mic_mode_default: MicMode::Jarvis,
             voice_route_default: OutputTarget::Station,
+            cue_route: CueRoute::FollowVoice,
             music_route: OutputTarget::Station,
         }
     }
@@ -365,6 +414,9 @@ impl PluginSettings {
         }
         if let Some(v) = map.get("voice_route_default").and_then(Value::as_str) {
             s.voice_route_default = OutputTarget::from_setting(v);
+        }
+        if let Some(c) = map.get("cue_route").and_then(Value::as_str).and_then(CueRoute::parse) {
+            s.cue_route = c;
         }
         if let Some(m) = map.get("music_route").and_then(Value::as_str) {
             s.music_route = OutputTarget::from_setting(m);
@@ -509,14 +561,11 @@ impl Hub {
                     .and_then(parse_num_i64)
                     .unwrap_or(0)
                     .clamp(-12, 24) as i32;
-                let route_on_play = row
-                    .get("route_on_play")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let route_on_trigger = row
-                    .get("route_on_trigger")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let gain_db = row
+                    .get("gain_db")
+                    .and_then(parse_num_i64)
+                    .unwrap_or(0)
+                    .clamp(-24, 12) as i32;
                 parsed.push(NodeConfig {
                     id,
                     name: name.to_string(),
@@ -529,8 +578,7 @@ impl Hub {
                     mic_mode,
                     delay_ms,
                     mic_gain_db,
-                    route_on_play,
-                    route_on_trigger,
+                    gain_db,
                 });
             }
         }
@@ -817,6 +865,7 @@ impl Hub {
                 "online": online,
                 "active": active,
                 "delay_ms": n.delay_ms,
+                "gain_db": n.gain_db,
             }));
         }
 
@@ -1449,11 +1498,17 @@ impl Hub {
     pub fn push_core_defaults(&self) {
         let s = self.settings();
         let voice = self.flags_for_target(&s.voice_route_default);
+        let cue = s
+            .cue_route
+            .to_target()
+            .map(|t| self.flags_for_target(&t).to_json())
+            .unwrap_or(Value::Null);
         let music = self.music_route_flags();
         self.send_core_control(&json!({
             "type": "defaults",
             "sync_buffer_ms": s.sync_buffer_ms,
             "voice": voice.to_json(),
+            "cue": cue,
             "music": music.to_json(),
         }));
         let sel = self.active_music_selection();
@@ -1632,24 +1687,22 @@ impl Hub {
             return true;
         }
         if let Some(pcm) = raw_frame.get_mut(HEADER_LEN..) {
-            apply_mic_gain_db(pcm, mic_gain_db);
+            apply_gain_db(pcm, mic_gain_db);
         }
         self.send_core_audio(raw_frame);
         true
     }
 
     pub fn record_trigger_origin(&self, node_id: &str, explicit: Option<ReplyTarget>) -> Option<OutputTarget> {
-        let (fallback, can_speaker, route_on_trigger) = {
+        let fallback = {
             let nodes = self.nodes.read().unwrap();
             let node = nodes.iter().find(|n| n.id == node_id && n.enabled && n.allow_mic)?;
-            let fb = self
-                .peers
+            self.peers
                 .read()
                 .unwrap()
                 .get(node_id)
                 .and_then(|p| p.reply_override.clone())
-                .unwrap_or_else(|| node.default_reply.clone());
-            (fb, node.allow_speaker, node.route_on_trigger)
+                .unwrap_or_else(|| node.default_reply.clone())
         };
         let output = explicit.unwrap_or(fallback).to_output(node_id);
         *self.mic_origin.write().unwrap() = Some(MicOrigin {
@@ -1658,9 +1711,6 @@ impl Hub {
         });
         *self.active_dialog_node.write().unwrap() = Some(node_id.to_string());
         self.in_dialog.store(true, Ordering::Release);
-        if can_speaker && route_on_trigger {
-            self.route_music_to_node(node_id);
-        }
         let voice_flags = self.flags_for_target(&output);
         let music_flags = self.music_route_flags();
         self.send_core_control(&json!({
@@ -1704,49 +1754,18 @@ impl Hub {
         true
     }
 
-    fn route_music_to_node(&self, node_id: &str) {
-        if !self.peers.read().unwrap().contains_key(node_id) {
-            return;
-        }
-        let cur = self.active_music_selection();
-        let has_phys = self.has_physical_peers.load(Ordering::Acquire);
-        if !cur.local && !has_phys && cur.node_ids.len() == 1 && cur.node_ids[0] == node_id {
-            return;
-        }
-        let has_house = self.has_house_snapshot();
-        self.set_virtual_selection(false, false, vec![node_id.to_string()]);
-        if has_house {
-            self.send_core_control(&json!({
-                "type": "house_action",
-                "node_id": node_id,
-                "payload": { "target": format!("node:{node_id}") },
-            }));
-        }
-    }
-
     pub fn request_media(&self, node_id: &str, action: &str) -> bool {
         if !matches!(action, "play_pause" | "next" | "prev") {
             return false;
         }
-        let (allowed, can_speaker, route_on_play) = {
+        let allowed = {
             let nodes = self.nodes.read().unwrap();
-            match nodes
+            nodes
                 .iter()
-                .find(|n| n.id == node_id && n.enabled && (n.allow_speaker || n.allow_mic))
-            {
-                Some(n) => (true, n.allow_speaker, n.route_on_play),
-                None => (false, false, false),
-            }
+                .any(|n| n.id == node_id && n.enabled && (n.allow_speaker || n.allow_mic))
         };
         if !allowed {
             return false;
-        }
-        if action == "play_pause"
-            && can_speaker
-            && route_on_play
-            && !self.music_playing()
-        {
-            self.route_music_to_node(node_id);
         }
         self.send_core_control(&json!({
             "type": "media",
@@ -1790,6 +1809,11 @@ impl Hub {
     }
 
     pub fn on_dialog_start(&self, source: &str) {
+        if matches!(source, "ready" | "after_reply" | "interrupt" | "resume")
+            && self.in_dialog.load(Ordering::Acquire)
+        {
+            return;
+        }
         self.in_dialog.store(true, Ordering::Release);
         if source != "удалённый микрофон" {
             *self.active_dialog_node.write().unwrap() = None;
@@ -1862,34 +1886,65 @@ impl Hub {
         CoreRouteFlags { local, bridge: !remote.is_empty(), sync_timed: false }
     }
 
-    pub fn forward_downstream(&self, is_music: bool, msg: OutboundMsg) {
-        let peer_ids = if is_music {
-            let sel = self.active_music_selection();
-            let nodes = self.nodes.read().unwrap();
-            let peers = self.peers.read().unwrap();
-            sel.node_ids
-                .into_iter()
-                .filter(|id| {
-                    peers.contains_key(id)
-                        && nodes.iter().any(|n| n.id == *id && n.enabled && n.allow_speaker)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            let target = self
-                .dialog_target
-                .read()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| self.settings.read().unwrap().voice_route_default.clone());
-            self.resolve_target_peers(&target).1
+    pub fn forward_downstream_kind(&self, kind: StreamKind, msg: OutboundMsg) {
+        let peer_ids = match kind {
+            StreamKind::Music => {
+                let sel = self.active_music_selection();
+                let nodes = self.nodes.read().unwrap();
+                let peers = self.peers.read().unwrap();
+                sel.node_ids
+                    .into_iter()
+                    .filter(|id| {
+                        peers.contains_key(id)
+                            && nodes.iter().any(|n| n.id == *id && n.enabled && n.allow_speaker)
+                    })
+                    .collect::<Vec<_>>()
+            }
+            StreamKind::Cue => {
+                let cue_target = self.settings().cue_route.to_target();
+                let target = cue_target.unwrap_or_else(|| {
+                    self.dialog_target
+                        .read()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| self.settings.read().unwrap().voice_route_default.clone())
+                });
+                self.resolve_target_peers(&target).1
+            }
+            StreamKind::Voice => {
+                let target = self
+                    .dialog_target
+                    .read()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| self.settings.read().unwrap().voice_route_default.clone());
+                self.resolve_target_peers(&target).1
+            }
         };
         if peer_ids.is_empty() {
             return;
         }
+        let node_gains: HashMap<String, i32> = {
+            let nodes = self.nodes.read().unwrap();
+            nodes.iter().map(|n| (n.id.clone(), n.gain_db)).collect()
+        };
         let peers = self.peers.read().unwrap();
         for id in &peer_ids {
             if let Some(peer) = peers.get(id) {
-                let _ = peer.tx.try_send(msg.clone());
+                let db = node_gains.get(id).copied().unwrap_or(0);
+                let out_msg = match &msg {
+                    OutboundMsg::Binary(bytes) if db != 0 => {
+                        if let Some(hlen) = audio_frame_header_len(bytes) {
+                            let mut scaled = bytes.clone();
+                            apply_gain_db(&mut scaled[hlen..], db);
+                            OutboundMsg::Binary(scaled)
+                        } else {
+                            msg.clone()
+                        }
+                    }
+                    _ => msg.clone(),
+                };
+                let _ = peer.tx.try_send(out_msg);
             }
         }
     }
@@ -1916,6 +1971,51 @@ mod tests {
         assert_eq!(f.seq, 7);
         assert!(decode_frame(&raw[..HEADER_LEN]).is_none());
         assert!(decode_frame(&raw[..raw.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn per_node_output_gain_scales_pcm_and_preserves_headers() {
+        let hub = Hub::new(PluginSettings::default());
+        hub.sync_nodes_from_settings(&map_of(json!({
+            "nodes": [
+                {"name": "Тихая", "token": "tok-quiet-1234", "enabled": true, "gain_db": -6},
+                {"name": "Громкая", "token": "tok-loud-5678", "enabled": true, "gain_db": 6}
+            ]
+        })));
+        let quiet = hub.authenticate("tok-quiet-1234").unwrap();
+        let loud = hub.authenticate("tok-loud-5678").unwrap();
+        let mut p_quiet = hub.register_peer(&quiet.id, "127.0.0.1".into());
+        let mut p_loud = hub.register_peer(&loud.id, "127.0.0.1".into());
+        hub.set_virtual_selection(false, false, vec![quiet.id.clone(), loud.id.clone()]);
+        while p_quiet.rx.try_recv().is_ok() {}
+        while p_loud.rx.try_recv().is_ok() {}
+
+        // 16-byte timestamped music frame
+        let mut frame = vec![KIND_MUSIC, FLAG_TIMESTAMPED, 2, 0, 0x80, 0xbb, 1, 0];
+        frame.extend_from_slice(&12345678i64.to_le_bytes());
+        frame.extend_from_slice(&1000i16.to_le_bytes());
+        frame.extend_from_slice(&(-1000i16).to_le_bytes());
+        let hdr = frame[..TS_HEADER_LEN].to_vec();
+
+        hub.forward_downstream_kind(StreamKind::Music, OutboundMsg::Binary(frame.clone()));
+
+        let OutboundMsg::Binary(q_out) = p_quiet.rx.try_recv().unwrap() else { panic!("expected binary") };
+        let OutboundMsg::Binary(l_out) = p_loud.rx.try_recv().unwrap() else { panic!("expected binary") };
+        assert_eq!(&q_out[..TS_HEADER_LEN], hdr.as_slice());
+        assert_eq!(&l_out[..TS_HEADER_LEN], hdr.as_slice());
+        let q_sample = i16::from_le_bytes([q_out[TS_HEADER_LEN], q_out[TS_HEADER_LEN + 1]]);
+        let l_sample = i16::from_le_bytes([l_out[TS_HEADER_LEN], l_out[TS_HEADER_LEN + 1]]);
+        assert!(q_sample < 600 && q_sample > 450, "got {q_sample}");
+        assert!(l_sample > 1900 && l_sample < 2100, "got {l_sample}");
+
+        // 8-byte non-timestamped voice frame
+        let mut vframe = vec![KIND_VOICE, 0, 1, 0, 0x80, 0x3e, 2, 0];
+        vframe.extend_from_slice(&2000i16.to_le_bytes());
+        assert_eq!(audio_frame_header_len(&vframe), Some(HEADER_LEN));
+        assert_eq!(audio_frame_header_len(&frame), Some(TS_HEADER_LEN));
+
+        hub.unregister_peer(&p_quiet);
+        hub.unregister_peer(&p_loud);
     }
 
     #[test]
@@ -2043,6 +2143,50 @@ mod tests {
         assert!(hub.on_mic_frame(&pc.id, MIC_FLAG_SELF, loud.clone()));
         assert!(core_rx.try_recv().is_ok());
 
+        // Continuation events within the same dialog keep active node and dialog target.
+        hub.on_dialog_start("удалённый микрофон");
+        for cont in ["ready", "after_reply", "interrupt", "resume"] {
+            hub.on_dialog_start(cont);
+            assert!(hub.in_dialog());
+            assert_eq!(hub.active_dialog_node.read().unwrap().as_deref(), Some(pc.id.as_str()));
+            assert!(hub.dialog_target.read().unwrap().is_some(), "dialog_target wiped on {cont}");
+        }
+
+        // Cue routing dropdown maps to core defaults and downstream forwarding independently.
+        assert_eq!(CueRoute::parse("Вслед за диалогом"), Some(CueRoute::FollowVoice));
+        assert_eq!(CueRoute::parse("Как голос"), Some(CueRoute::FollowVoice));
+        assert_eq!(CueRoute::parse("Только на колонке"), Some(CueRoute::Station));
+        assert_eq!(CueRoute::parse("На всех устройствах"), Some(CueRoute::All));
+        assert_eq!(CueRoute::parse("Только на подключённых"), Some(CueRoute::Remote));
+
+        let mut cue_map = Map::new();
+        cue_map.insert("cue_route".into(), json!("Только на колонке"));
+        hub.update_settings(PluginSettings::from_map(&cue_map));
+        let mut saw_station_cue = false;
+        while let Ok((mt, payload)) = core_rx.try_recv() {
+            if mt == MSG_CONTROL {
+                let ev: Value = serde_json::from_slice(&payload).unwrap();
+                if ev["type"] == "defaults" && ev["cue"] == json!({"local": true, "bridge": false, "sync_timed": false}) {
+                    saw_station_cue = true;
+                }
+            }
+        }
+        assert!(saw_station_cue, "defaults must include explicit station cue route");
+
+        let mut follow_map = Map::new();
+        follow_map.insert("cue_route".into(), json!("Вслед за диалогом"));
+        hub.update_settings(PluginSettings::from_map(&follow_map));
+        let mut saw_null_cue = false;
+        while let Ok((mt, payload)) = core_rx.try_recv() {
+            if mt == MSG_CONTROL {
+                let ev: Value = serde_json::from_slice(&payload).unwrap();
+                if ev["type"] == "defaults" && ev.get("cue") == Some(&Value::Null) {
+                    saw_null_cue = true;
+                }
+            }
+        }
+        assert!(saw_null_cue, "defaults must send cue=null when switching back to follow voice");
+
         // Dialog end clears active node and stops forwarding.
         hub.on_dialog_end();
         assert!(!hub.in_dialog());
@@ -2133,120 +2277,62 @@ mod tests {
             "peers": [{"id": "p1", "name": "Спальня", "online": true, "active": false}],
         })));
 
-        // Play from virtual speaker routes music output to that node when paused and route_on_play is true.
+        // Media play_pause forwards the command without hijacking music output.
         hub.set_virtual_selection(true, true, vec![]);
         hub.set_music_playing(false);
         while core_rx.try_recv().is_ok() {}
         assert!(hub.request_media(&pc.id, "play_pause"));
-        let sel = hub.active_music_selection();
-        assert!(!sel.local);
-        assert_eq!(sel.node_ids, vec![pc.id.clone()]);
-        let mut saw_house_target = false;
+        assert!(hub.active_music_selection().local);
+        let mut saw_house = false;
         let mut saw_media_node = false;
         while let Ok((kind, buf)) = core_rx.try_recv() {
             if kind == MSG_CONTROL
                 && let Ok(v) = serde_json::from_slice::<Value>(&buf)
             {
-                if v["type"] == "house_action" && v["payload"]["target"] == format!("node:{}", pc.id) {
-                    saw_house_target = true;
+                if v["type"] == "house_action" {
+                    saw_house = true;
                 }
                 if v["type"] == "media" && v["action"] == "play_pause" && v["node_id"] == pc.id {
                     saw_media_node = true;
                 }
             }
         }
-        assert!(saw_house_target);
+        assert!(!saw_house);
         assert!(saw_media_node);
 
-        // Pause (when already playing) does NOT yank output back onto the virtual speaker.
-        hub.set_virtual_selection(true, false, vec![]);
-        hub.set_music_playing(true);
-        while core_rx.try_recv().is_ok() {}
-        assert!(hub.request_media(&pc.id, "play_pause"));
-        assert!(hub.active_music_selection().local);
-        let mut saw_house = false;
-        while let Ok((kind, buf)) = core_rx.try_recv() {
-            if kind == MSG_CONTROL
-                && let Ok(v) = serde_json::from_slice::<Value>(&buf)
-                && v["type"] == "house_action"
-            {
-                saw_house = true;
-            }
-        }
-        assert!(!saw_house);
-
-        // Disabling route_on_play / route_on_trigger per node affects only that node.
-        hub.sync_nodes_from_settings(&map_of(json!({
-            "nodes": [
-                {"name": "Компьютер", "token": "tok-pc-online-123", "enabled": true, "delay_ms": 0, "route_on_play": false, "route_on_trigger": false},
-                {"name": "Спальня", "token": "tok-bed-online-456", "enabled": true, "delay_ms": 20, "route_on_play": true, "route_on_trigger": true}
-            ]
-        })));
+        // Trigger on a virtual node routes voice replies via mic_route without changing music output.
         let _p_bed = hub.register_peer(&bed.id, "127.0.0.1".into());
         hub.set_virtual_selection(true, false, vec![]);
-        hub.set_music_playing(false);
-        while core_rx.try_recv().is_ok() {}
-        assert!(hub.request_media(&pc.id, "play_pause"));
-        assert!(hub.active_music_selection().local);
-        let mut saw_house_disabled = false;
-        while let Ok((kind, buf)) = core_rx.try_recv() {
-            if kind == MSG_CONTROL
-                && let Ok(v) = serde_json::from_slice::<Value>(&buf)
-                && v["type"] == "house_action"
-            {
-                saw_house_disabled = true;
-            }
-        }
-        assert!(!saw_house_disabled);
-
-        // Trigger on pc with route_on_trigger: false keeps music on local speaker.
         while core_rx.try_recv().is_ok() {}
         assert!(hub.record_trigger_origin(&pc.id, None).is_some());
         assert!(hub.active_music_selection().local);
-        let mut saw_trig_house_disabled = false;
-        while let Ok((kind, buf)) = core_rx.try_recv() {
-            if kind == MSG_CONTROL
-                && let Ok(v) = serde_json::from_slice::<Value>(&buf)
-                && v["type"] == "house_action"
-            {
-                saw_trig_house_disabled = true;
-            }
-        }
-        assert!(!saw_trig_house_disabled);
-        hub.on_dialog_end();
-
-        // Trigger on bed with route_on_trigger: true switches music output to bed.
-        while core_rx.try_recv().is_ok() {}
-        assert!(hub.record_trigger_origin(&bed.id, None).is_some());
-        assert!(!hub.active_music_selection().local);
-        assert_eq!(hub.active_music_selection().node_ids, vec![bed.id.clone()]);
-        let mut saw_trig_house_bed = false;
-        let mut saw_trig_route_bridge = false;
+        let mut saw_trig_house = false;
+        let mut saw_trig_voice_bridge = false;
         while let Ok((kind, buf)) = core_rx.try_recv() {
             if kind == MSG_CONTROL
                 && let Ok(v) = serde_json::from_slice::<Value>(&buf)
             {
-                if v["type"] == "house_action" && v["payload"]["target"] == format!("node:{}", bed.id) {
-                    saw_trig_house_bed = true;
+                if v["type"] == "house_action" {
+                    saw_trig_house = true;
                 }
                 if v["type"] == "mic_route"
-                    && v["music"]["bridge"] == true
-                    && v["music"]["local"] == false
+                    && v["voice"]["bridge"] == true
+                    && v["music"]["local"] == true
+                    && v["music"]["bridge"] == false
                 {
-                    saw_trig_route_bridge = true;
+                    saw_trig_voice_bridge = true;
                 }
             }
         }
-        assert!(saw_trig_house_bed);
-        assert!(saw_trig_route_bridge);
+        assert!(!saw_trig_house);
+        assert!(saw_trig_voice_bridge);
         hub.on_dialog_end();
 
-        // Meanwhile another virtual node with route_on_play: true still switches output on Play.
-        hub.set_virtual_selection(true, false, vec![]);
+        // Trigger on another virtual node also leaves music output untouched.
         while core_rx.try_recv().is_ok() {}
-        assert!(hub.request_media(&bed.id, "play_pause"));
-        assert!(!hub.active_music_selection().local);
-        assert_eq!(hub.active_music_selection().node_ids, vec![bed.id.clone()]);
+        assert!(hub.record_trigger_origin(&bed.id, None).is_some());
+        assert!(hub.active_music_selection().local);
+        hub.on_dialog_end();
         hub.unregister_peer(&_p_bed);
 
         hub.set_core_tx(None);

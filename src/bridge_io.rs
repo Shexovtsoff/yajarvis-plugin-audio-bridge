@@ -1,6 +1,6 @@
 //! Мост по UNIX-сокету между плагином и ядром YaJarvis + сверка часов.
 
-use crate::hub::{Hub, KIND_MUSIC, MAX_WIRE_LEN, MSG_AUDIO, MSG_CONTROL, OutboundMsg, plugin_us};
+use crate::hub::{Hub, KIND_CUE, KIND_MUSIC, MAX_WIRE_LEN, MSG_AUDIO, MSG_CONTROL, OutboundMsg, StreamKind, plugin_us};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -122,8 +122,12 @@ pub async fn run_core_bridge(hub: Arc<Hub>, sock_path: String, mut shutdown: wat
             let payload = &buf[1..];
             match msg_type {
                 MSG_AUDIO => {
-                    let is_music = payload.first().copied() == Some(KIND_MUSIC);
-                    hub.forward_downstream(is_music, OutboundMsg::Binary(payload.to_vec()));
+                    let kind = match payload.first().copied() {
+                        Some(KIND_MUSIC) => StreamKind::Music,
+                        Some(KIND_CUE) => StreamKind::Cue,
+                        _ => StreamKind::Voice,
+                    };
+                    hub.forward_downstream_kind(kind, OutboundMsg::Binary(payload.to_vec()));
                 }
                 MSG_CONTROL => handle_core_control(&hub, &pending, payload),
                 _ => {}
@@ -194,8 +198,12 @@ fn handle_core_control(hub: &Hub, pending: &PendingPings, payload: &[u8]) {
             }
         }
         "stream_start" | "stream_stop" => {
-            let is_music = v["stream"].as_str() == Some("music");
-            hub.forward_downstream(is_music, OutboundMsg::Text(text));
+            let kind = match v["stream"].as_str() {
+                Some("music") => StreamKind::Music,
+                Some("cue") => StreamKind::Cue,
+                _ => StreamKind::Voice,
+            };
+            hub.forward_downstream_kind(kind, OutboundMsg::Text(text));
         }
         _ => {}
     }

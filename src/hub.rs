@@ -1693,6 +1693,64 @@ impl Hub {
         true
     }
 
+    pub fn active_dialog_node_id(&self) -> Option<String> {
+        self.active_dialog_node.read().unwrap().clone()
+    }
+
+    pub fn active_dialog_holder_info(&self) -> (Option<String>, Option<String>) {
+        if !self.in_dialog.load(Ordering::Acquire) {
+            return (None, None);
+        }
+        match self.active_dialog_node.read().unwrap().clone() {
+            Some(id) => {
+                let name = self.node_display_name(&id);
+                (Some(id), Some(name))
+            }
+            None => (
+                Some("station".to_string()),
+                Some(self.station_name.read().unwrap().clone()),
+            ),
+        }
+    }
+
+    pub fn mic_status_for(&self, node_id: &str) -> Value {
+        let in_dialog = self.in_dialog.load(Ordering::Acquire);
+        let (active_id, by_name) = self.active_dialog_holder_info();
+        let busy_by_other = in_dialog && active_id.as_deref() != Some(node_id);
+        json!({
+            "type": "mic_status",
+            "available": !busy_by_other,
+            "busy": busy_by_other,
+            "in_dialog": in_dialog,
+            "active_node_id": active_id,
+            "by_name": by_name,
+        })
+    }
+
+    fn node_display_name(&self, node_id: &str) -> String {
+        self.nodes
+            .read()
+            .unwrap()
+            .iter()
+            .find(|n| n.id == node_id)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| node_id.to_string())
+    }
+
+    fn send_busy(&self, requester_id: &str, holder_id: &str, holder_name: &str, msg: String) {
+        self.send_text_to(
+            requester_id,
+            json!({
+                "type": "busy",
+                "reason": "dialog_active",
+                "by_node_id": holder_id,
+                "by_name": holder_name,
+                "message": msg,
+            })
+            .to_string(),
+        );
+    }
+
     pub fn record_trigger_origin(&self, node_id: &str, explicit: Option<ReplyTarget>) -> Option<OutputTarget> {
         let fallback = {
             let nodes = self.nodes.read().unwrap();
@@ -1704,13 +1762,40 @@ impl Hub {
                 .and_then(|p| p.reply_override.clone())
                 .unwrap_or_else(|| node.default_reply.clone())
         };
+        let busy_holder: Option<(String, String)> = {
+            let mut active = self.active_dialog_node.write().unwrap();
+            if self.in_dialog.load(Ordering::Acquire) && active.as_deref() != Some(node_id) {
+                let (by_id, by_name) = match active.clone() {
+                    Some(other_id) => {
+                        let name = self.node_display_name(&other_id);
+                        (other_id, name)
+                    }
+                    None => (
+                        "station".to_string(),
+                        self.station_name.read().unwrap().clone(),
+                    ),
+                };
+                Some((by_id, by_name))
+            } else {
+                *active = Some(node_id.to_string());
+                self.in_dialog.store(true, Ordering::Release);
+                None
+            }
+        };
+        if let Some((by_id, by_name)) = busy_holder {
+            self.send_busy(
+                node_id,
+                &by_id,
+                &by_name,
+                format!("Микрофон сейчас занят («{by_name}»)."),
+            );
+            return None;
+        }
         let output = explicit.unwrap_or(fallback).to_output(node_id);
         *self.mic_origin.write().unwrap() = Some(MicOrigin {
             output: output.clone(),
             at: Instant::now(),
         });
-        *self.active_dialog_node.write().unwrap() = Some(node_id.to_string());
-        self.in_dialog.store(true, Ordering::Release);
         let voice_flags = self.flags_for_target(&output);
         let music_flags = self.music_route_flags();
         self.send_core_control(&json!({
@@ -1746,6 +1831,20 @@ impl Hub {
         }
         {
             let mut active = self.active_dialog_node.write().unwrap();
+            if let Some(other) = active.as_deref()
+                && other != node_id
+            {
+                let other_id = other.to_string();
+                drop(active);
+                let name = self.node_display_name(&other_id);
+                self.send_busy(
+                    node_id,
+                    &other_id,
+                    &name,
+                    format!("Диалог сейчас ведётся с «{name}»."),
+                );
+                return false;
+            }
             if active.as_deref() == Some(node_id) {
                 *active = None;
             }
@@ -2016,6 +2115,60 @@ mod tests {
 
         hub.unregister_peer(&p_quiet);
         hub.unregister_peer(&p_loud);
+    }
+
+    #[test]
+    fn concurrent_trigger_returns_busy_and_releases_on_end() {
+        let hub = Hub::new(PluginSettings::default());
+        hub.set_station_name("Зал");
+        hub.sync_nodes_from_settings(&map_of(json!({
+            "nodes": [
+                {"name": "ПК", "token": "tok-pc-busy-1234", "enabled": true},
+                {"name": "Ноут", "token": "tok-lt-busy-5678", "enabled": true}
+            ]
+        })));
+        let pc = hub.authenticate("tok-pc-busy-1234").unwrap();
+        let lt = hub.authenticate("tok-lt-busy-5678").unwrap();
+        let p_pc = hub.register_peer(&pc.id, "127.0.0.1".into());
+        let mut p_lt = hub.register_peer(&lt.id, "127.0.0.1".into());
+        while p_lt.rx.try_recv().is_ok() {}
+
+        assert_eq!(hub.mic_status_for(&lt.id)["available"], true);
+        assert!(hub.record_trigger_origin(&pc.id, None).is_some());
+        assert_eq!(hub.active_dialog_node_id().as_deref(), Some(pc.id.as_str()));
+        let st_pc = hub.mic_status_for(&pc.id);
+        let st_lt = hub.mic_status_for(&lt.id);
+        assert_eq!(st_pc["available"], true);
+        assert_eq!(st_pc["busy"], false);
+        assert_eq!(st_lt["available"], false);
+        assert_eq!(st_lt["busy"], true);
+        assert_eq!(st_lt["active_node_id"], pc.id);
+        assert_eq!(st_lt["by_name"], "ПК");
+
+        // Second node cannot steal active dialog or cancel it.
+        assert!(hub.record_trigger_origin(&lt.id, None).is_none());
+        assert_eq!(hub.active_dialog_node_id().as_deref(), Some(pc.id.as_str()));
+        let OutboundMsg::Text(busy_json) = p_lt.rx.try_recv().unwrap() else { panic!("expected text") };
+        let v: Value = serde_json::from_str(&busy_json).unwrap();
+        assert_eq!(v["type"], "busy");
+        assert_eq!(v["reason"], "dialog_active");
+        assert_eq!(v["by_node_id"], pc.id);
+
+        assert!(!hub.request_cancel(&lt.id));
+        assert_eq!(hub.active_dialog_node_id().as_deref(), Some(pc.id.as_str()));
+        let OutboundMsg::Text(cancel_busy) = p_lt.rx.try_recv().unwrap() else { panic!("expected text") };
+        let vc: Value = serde_json::from_str(&cancel_busy).unwrap();
+        assert_eq!(vc["type"], "busy");
+
+        // After dialog ends, second node can trigger cleanly.
+        hub.on_dialog_end();
+        assert!(hub.active_dialog_node_id().is_none());
+        assert_eq!(hub.mic_status_for(&lt.id)["available"], true);
+        assert!(hub.record_trigger_origin(&lt.id, None).is_some());
+        assert_eq!(hub.active_dialog_node_id().as_deref(), Some(lt.id.as_str()));
+
+        hub.unregister_peer(&p_pc);
+        hub.unregister_peer(&p_lt);
     }
 
     #[test]

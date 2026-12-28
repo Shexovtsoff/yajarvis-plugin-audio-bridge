@@ -114,6 +114,10 @@
   - Стереопара (передаётся в ядро): `{ "type": "set_output", "stereo": { "partner_id": "<id>", "side": "left" } }` (`"left"` | `"right"` | `"both"` | `"off"`)
   - Синхронизация громкости: `{ "type": "set_output", "sync_volume": true }`
   - Выход ведомой колонки из группы: `{ "type": "set_output", "leave_follower": true }`
+- **Проверить доступность микрофона (`get_mic_status`):**
+  ```json
+  { "type": "get_mic_status" }
+  ```
 - **Запросить список колонок (`get_outputs`):**
   ```json
   { "type": "get_outputs" }
@@ -162,7 +166,9 @@
   ```
   Смещение часов считается по NTP-формуле (при времени приёма `c1`): `offset ≈ s_us - (c0 + c1) / 2`, целевое локальное время воспроизведения пакета `at_us`: `at_local = at_us - offset + delay_ms * 1000`.
 - **Обновление списка колонок (`outputs`):** рассылается всем клиентам при любых изменениях состава, стереопары или маршрута.
-- **Состояние диалога (`state`):** `{"type": "state", "dialog": "listening" | "thinking" | "speaking" | "ended"}`.
+- **Статус микрофона (`mic_status`):** `{"type": "mic_status", "available": true | false, "busy": true | false, "in_dialog": true | false, "active_node_id": "..." | "station" | null, "by_name": "..." | null}`.
+- **Канал занят (`busy`):** отправляется в ответ на `trigger` / `cancel` от другого узла во время чужого диалога: `{"type": "busy", "reason": "dialog_active", "by_node_id": "...", "by_name": "...", "message": "..."}`.
+- **Состояние диалога (`state`):** `{"type": "state", "dialog": "listening" | "thinking" | "speaking" | "ended", "busy": true | false, "active_node_id": "..." | null, "by_name": "..." | null}`. При `dialog: "ended"` (`busy: false`) микрофон снова свободен.
 - **Состояние музыки (`music`):** `{"type": "music", "playing": true | false}`.
 - **Ошибка (`error`):** `{"type": "error", "message": "..."}`.
 - **Heartbeat (`pong`):** `{"type": "pong"}`.

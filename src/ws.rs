@@ -195,6 +195,8 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>, port
         "core_us": hub.core_now_us(),
         "music_playing": hub.music_playing(),
         "in_dialog": hub.in_dialog(),
+        "busy": hub.in_dialog(),
+        "active_dialog_node": hub.active_dialog_node_id(),
         "outputs": hub.outputs_snapshot(),
         "audio": {
             "voice_format": "pcm_s16le",
@@ -305,6 +307,9 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>, port
                                 }
                             }
                         }
+                    }
+                    "get_mic_status" => {
+                        hub.send_text_to(&node_id, hub.mic_status_for(&node_id).to_string());
                     }
                     "get_outputs" => {
                         hub.send_core_control(&json!({"type": "house_refresh"}));

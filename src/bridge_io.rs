@@ -152,12 +152,23 @@ fn handle_core_control(hub: &Hub, pending: &PendingPings, payload: &[u8]) {
     let text = String::from_utf8_lossy(payload).into_owned();
     match v["type"].as_str().unwrap_or("") {
         "dialog" => {
-            match v["state"].as_str().unwrap_or("") {
+            let dlg = v["state"].as_str().unwrap_or("");
+            match dlg {
                 "listening" => hub.on_dialog_start(v["source"].as_str().unwrap_or("")),
                 "ended" => hub.on_dialog_end(),
                 _ => {}
             }
-            hub.broadcast_text_all(&json!({"type": "state", "dialog": v["state"]}).to_string());
+            let (active_id, by_name) = hub.active_dialog_holder_info();
+            hub.broadcast_text_all(
+                &json!({
+                    "type": "state",
+                    "dialog": dlg,
+                    "busy": dlg != "ended",
+                    "active_node_id": active_id,
+                    "by_name": by_name,
+                })
+                .to_string(),
+            );
         }
         "music_from_dialog" => hub.on_music_from_dialog(),
         "music_state" => {

@@ -251,6 +251,25 @@ impl MusicSelection {
     }
 }
 
+pub fn parse_node_icon_opt(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_lowercase().as_str() {
+        "" | "auto" | "авто" => None,
+        "pc" | "компьютер" | "пк" => Some("pc"),
+        "phone" | "телефон" | "смартфон" | "smartphone" => Some("phone"),
+        "laptop" | "ноутбук" => Some("laptop"),
+        "tablet" | "планшет" => Some("tablet"),
+        "headphones" | "наушники" => Some("headphones"),
+        "tv" | "телевизор" | "тв" => Some("tv"),
+        "speaker" | "колонка" => Some("speaker"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub fn parse_node_icon(raw: &str) -> &'static str {
+    parse_node_icon_opt(raw).unwrap_or("pc")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeConfig {
     pub id: String,
@@ -267,6 +286,8 @@ pub struct NodeConfig {
     pub mic_gain_db: i32,
     #[serde(default)]
     pub gain_db: i32,
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -302,6 +323,7 @@ struct ConnectedPeer {
     cancel: watch::Sender<bool>,
     reply_override: Option<ReplyTarget>,
     mic_mode_override: Option<MicMode>,
+    icon_override: Option<&'static str>,
 }
 
 struct MicOrigin {
@@ -566,6 +588,11 @@ impl Hub {
                     .and_then(parse_num_i64)
                     .unwrap_or(0)
                     .clamp(-24, 12) as i32;
+                let icon = row
+                    .get("icon")
+                    .and_then(Value::as_str)
+                    .and_then(parse_node_icon_opt)
+                    .map(str::to_string);
                 parsed.push(NodeConfig {
                     id,
                     name: name.to_string(),
@@ -579,6 +606,7 @@ impl Hub {
                     delay_ms,
                     mic_gain_db,
                     gain_db,
+                    icon,
                 });
             }
         }
@@ -844,7 +872,8 @@ impl Hub {
         }
 
         for n in &speaker_nodes {
-            let online = peers.contains_key(&n.id);
+            let peer_entry = peers.get(&n.id);
+            let online = peer_entry.is_some();
             let nid = format!("node:{}", n.id);
             let active = online && sel.node_ids.iter().any(|x| x == &n.id);
             if online {
@@ -855,6 +884,12 @@ impl Hub {
                 active_node_ids.push(n.id.clone());
                 active_names.push(n.name.clone());
             }
+            let icon = n
+                .icon
+                .as_deref()
+                .and_then(parse_node_icon_opt)
+                .or_else(|| peer_entry.and_then(|p| p.icon_override))
+                .unwrap_or("pc");
             outputs.push(json!({
                 "id": nid,
                 "kind": "node",
@@ -862,6 +897,7 @@ impl Hub {
                 "group": "virtual",
                 "label": n.name,
                 "sub": "виртуальная",
+                "icon": icon,
                 "online": online,
                 "active": active,
                 "delay_ms": n.delay_ms,
@@ -1584,6 +1620,7 @@ impl Hub {
                 cancel: cancel_tx,
                 reply_override: None,
                 mic_mode_override: None,
+                icon_override: None,
             },
         );
         if let Some(old) = prev {
@@ -1638,6 +1675,25 @@ impl Hub {
                 Some(MicMode::Auto) | None => None,
                 other => other,
             };
+        }
+    }
+
+    pub fn set_peer_icon_override(&self, node_id: &str, icon: Option<&'static str>) {
+        let changed = {
+            let mut peers = self.peers.write().unwrap();
+            if let Some(peer) = peers.get_mut(node_id) {
+                if peer.icon_override != icon {
+                    peer.icon_override = icon;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.broadcast_outputs();
         }
     }
 
@@ -2497,5 +2553,18 @@ mod tests {
         hub.unregister_peer(&p_pc);
         assert!(hub.active_music_selection().local);
         assert!(hub.active_music_selection().node_ids.is_empty());
+    }
+
+    #[test]
+    fn parse_node_icon_maps_ru_and_en_values() {
+        assert_eq!(parse_node_icon("Телефон"), "phone");
+        assert_eq!(parse_node_icon("phone"), "phone");
+        assert_eq!(parse_node_icon("Ноутбук"), "laptop");
+        assert_eq!(parse_node_icon("Планшет"), "tablet");
+        assert_eq!(parse_node_icon("Наушники"), "headphones");
+        assert_eq!(parse_node_icon("Телевизор"), "tv");
+        assert_eq!(parse_node_icon("Колонка"), "speaker");
+        assert_eq!(parse_node_icon("Компьютер"), "pc");
+        assert_eq!(parse_node_icon("unknown"), "pc");
     }
 }

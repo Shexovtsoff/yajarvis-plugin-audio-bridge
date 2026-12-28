@@ -274,6 +274,9 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>, port
                         if let Some(mm) = v["mic_mode"].as_str() {
                             hub.set_peer_mic_mode_override(&node_id, MicMode::parse(mm));
                         }
+                        if let Some(ic) = v["icon"].as_str() {
+                            hub.set_peer_icon_override(&node_id, crate::hub::parse_node_icon_opt(ic));
+                        }
                     }
                     "trigger" => {
                         let rt = v["reply_target"].as_str().and_then(ReplyTarget::parse);

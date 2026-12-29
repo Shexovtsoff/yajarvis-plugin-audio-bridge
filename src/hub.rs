@@ -756,6 +756,19 @@ impl Hub {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| self.station_name.read().unwrap().clone());
+        let local_model = house
+            .as_ref()
+            .and_then(|h| h.get("model"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let output_order: Vec<String> = house
+            .as_ref()
+            .and_then(|h| h["output_order"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
         let house_local_active = house
             .as_ref()
             .and_then(|h| h["local_active"].as_bool())
@@ -818,16 +831,18 @@ impl Hub {
             sel.local
         };
 
-        let mut outputs = vec![json!({
+        let mut physical = vec![json!({
             "id": "station",
             "kind": "station",
             "group": "physical",
             "label": local_name,
             "sub": "эта колонка",
+            "model": local_model,
             "online": true,
             "active": local_active,
             "channel": local_channel,
         })];
+        let mut virtual_items = Vec::new();
         let mut active_ids = Vec::new();
         let mut active_names = Vec::new();
         let mut active_node_ids = Vec::new();
@@ -858,13 +873,14 @@ impl Hub {
                 ("right", true) => json!("L"),
                 _ => Value::Null,
             };
-            outputs.push(json!({
+            physical.push(json!({
                 "id": wire_id,
                 "kind": "house",
                 "house_id": id,
                 "group": "physical",
                 "label": name,
                 "sub": "колонка в доме",
+                "model": p.get("model").cloned().unwrap_or(Value::Null),
                 "online": online,
                 "active": active,
                 "channel": partner_channel,
@@ -890,7 +906,7 @@ impl Hub {
                 .and_then(parse_node_icon_opt)
                 .or_else(|| peer_entry.and_then(|p| p.icon_override))
                 .unwrap_or("pc");
-            outputs.push(json!({
+            virtual_items.push(json!({
                 "id": nid,
                 "kind": "node",
                 "node_id": n.id,
@@ -904,6 +920,17 @@ impl Hub {
                 "gain_db": n.gain_db,
             }));
         }
+
+        if !output_order.is_empty() {
+            let rank = |v: &Value| -> usize {
+                let id = v["id"].as_str().unwrap_or("");
+                output_order.iter().position(|x| x == id).unwrap_or(usize::MAX)
+            };
+            physical.sort_by_key(rank);
+            virtual_items.sort_by_key(rank);
+        }
+        let mut outputs = physical;
+        outputs.extend(virtual_items);
 
         let online_count = all_online_ids.len();
         let all_active = online_count >= 2 && active_ids.len() == online_count;
@@ -953,6 +980,7 @@ impl Hub {
             "is_follower": is_follower,
             "lead_name": lead_name,
             "sync_volume": sync_volume,
+            "output_order": output_order,
             "can_stereo": can_stereo,
             "outputs": outputs,
         })
@@ -2566,5 +2594,43 @@ mod tests {
         assert_eq!(parse_node_icon("Колонка"), "speaker");
         assert_eq!(parse_node_icon("Компьютер"), "pc");
         assert_eq!(parse_node_icon("unknown"), "pc");
+    }
+
+    #[test]
+    fn outputs_snapshot_applies_output_order_and_models() {
+        let hub = Hub::new(PluginSettings::default());
+        hub.sync_nodes_from_settings(&map_of(json!({
+            "nodes": [
+                {"name": "ПК", "token": "tok-pc-order-123", "enabled": true, "icon": "pc"},
+                {"name": "Телефон", "token": "tok-ph-order-456", "enabled": true, "icon": "phone"}
+            ]
+        })));
+        let pc = hub.authenticate("tok-pc-order-123").unwrap();
+        let ph = hub.authenticate("tok-ph-order-456").unwrap();
+        let _p_pc = hub.register_peer(&pc.id, "127.0.0.1".into());
+        let _p_ph = hub.register_peer(&ph.id, "127.0.0.2".into());
+        let id_pc = format!("node:{}", pc.id);
+        let id_ph = format!("node:{}", ph.id);
+        let want_order = vec!["house:s2".to_string(), "station".to_string(), id_ph.clone(), id_pc.clone()];
+        hub.set_house_snapshot(Some(json!({
+            "local_name": "Гостиная",
+            "model": "midi",
+            "local_active": true,
+            "output_order": want_order,
+            "peers": [
+                { "id": "s2", "name": "Спальня", "model": "mini3pro", "online": true, "active": false }
+            ],
+        })));
+        let snap = hub.outputs_snapshot();
+        let ids: Vec<&str> = snap["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["house:s2", "station", id_ph.as_str(), id_pc.as_str()]);
+        assert_eq!(snap["outputs"][0]["model"], "mini3pro");
+        assert_eq!(snap["outputs"][1]["model"], "midi");
+        assert_eq!(snap["output_order"], json!(want_order));
     }
 }

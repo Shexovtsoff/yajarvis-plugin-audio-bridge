@@ -55,17 +55,17 @@ impl AudioBridgePlugin {
                     break;
                 }
                 let open_res = host
-                    .call("audio.bridge.open", Value::Null, std::time::Duration::from_secs(5))
+                    .call("audio.tap.open", Value::Null, std::time::Duration::from_secs(5))
                     .await
                     .and_then(|reply| {
                         reply["socket"]
                             .as_str()
                             .map(str::to_owned)
-                            .ok_or_else(|| "Ядро не вернуло путь сокета аудиомоста".into())
+                            .ok_or_else(|| "Ядро не вернуло путь сокета audio.tap".into())
                     });
                 match open_res {
                     Ok(sock_path) => {
-                        bridge_io::run_core_bridge(hub.clone(), sock_path, rx.clone()).await;
+                        bridge_io::run_core_bridge(hub.clone(), host.clone(), sock_path, rx.clone()).await;
                         break;
                     }
                     Err(e) => {
@@ -238,6 +238,52 @@ impl Plugin for AudioBridgePlugin {
         Box::pin(async move {
             match method.as_str() {
                 "panel.action" => self.handle_action(params),
+                "panel.widget.render" => {
+                    let snap = self.hub.outputs_snapshot();
+                    let active_label = snap["active_label"].as_str().unwrap_or("Колонка");
+                    let virt_items: Vec<Value> = snap["outputs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|o| o["group"] == "virtual")
+                        .map(|o| {
+                            let online = o["online"].as_bool().unwrap_or(false);
+                            let active = o["active"].as_bool().unwrap_or(false);
+                            json!({
+                                "label": o["label"].as_str().unwrap_or("Устройство"),
+                                "value": if active { "Активно" } else if online { "В сети" } else { "Офлайн" },
+                                "tone": if active { "ok" } else if online { "acc" } else { "" }
+                            })
+                        })
+                        .take(8)
+                        .collect();
+                    let online_virt = snap["outputs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|o| o["group"] == "virtual" && o["online"].as_bool().unwrap_or(false))
+                        .count();
+                    let mut blocks = vec![json!({
+                        "type": "stat",
+                        "value": active_label,
+                        "label": "текущий вывод",
+                        "hint": format!("Виртуальных в сети: {online_virt}"),
+                        "tone": if online_virt > 0 { "ok" } else { "" }
+                    })];
+                    if !virt_items.is_empty() {
+                        blocks.push(json!({ "type": "list", "items": virt_items }));
+                    }
+                    Ok(json!({
+                        "title": "Аудиомост",
+                        "badge": if online_virt > 0 { format!("{online_virt} в сети") } else { "Нет".into() },
+                        "accent": if online_virt > 0 { "ok" } else { "" },
+                        "blocks": blocks
+                    }))
+                }
+                "event" => {
+                    bridge_io::on_core_event(&self.hub, &self.host, &params);
+                    Ok(Value::Null)
+                }
                 "audio.outputs" => Ok(self.hub.outputs_snapshot()),
                 "audio.set_virtual" => {
                     let local = params["local"].as_bool().unwrap_or(true);
@@ -279,7 +325,7 @@ impl Plugin for AudioBridgePlugin {
         let host = self.host.clone();
         tokio::spawn(async move {
             let _ = host
-                .call("audio.bridge.close", Value::Null, std::time::Duration::from_secs(5))
+                .call("audio.tap.close", Value::Null, std::time::Duration::from_secs(5))
                 .await;
         });
     }

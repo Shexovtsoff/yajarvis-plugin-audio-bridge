@@ -27,7 +27,7 @@
 
 ## Клиенты
 
-- **Windows:** **[YaJarvis Bridge PC](https://github.com/Shexovtsoff/yajarvis-bridge-pc)** — готовый установщик в [Releases](https://github.com/Shexovtsoff/yajarvis-bridge-pc/releases/latest) (`YaJarvisBridgePC-Setup-*.exe`).
+- **Windows:** **[Yajarvis Hub](https://github.com/Shexovtsoff/yajarvis-bridge-pc)** — готовый установщик в [Releases](https://github.com/Shexovtsoff/yajarvis-bridge-pc/releases/latest) (`YajarvisHub-Setup-*.exe`).
 - **Первое подключение:**
   1. Установите плагин на колонку и откройте **Плагины → Аудиомост**.
   2. Нажмите **«Создать ключ»** и добавьте строку в таблицу **«Виртуальные колонки»**.
@@ -74,7 +74,7 @@
 ├── Cargo.toml           # Зависимости Rust-плагина
 ├── Cargo.lock
 ├── .github/workflows/
-│   └── release.yml      # Автосборка arm64 / armv7 и публикация релизов (SDK v0.11.9)
+│   └── release.yml      # Автосборка arm64 / armv7 / android-arm64 и публикация релизов (SDK v0.11.9)
 └── src/
     ├── main.rs          # Точка входа, виджет, RPC-обработчики и инструмент audio_output
     ├── bridge_io.rs     # Адаптер к audio.tap, событиям и audio_outputs ядра

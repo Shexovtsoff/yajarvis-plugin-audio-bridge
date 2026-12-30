@@ -22,6 +22,8 @@ pub const MAX_WIRE_LEN: usize = 65536;
 const MAX_NODES: usize = 16;
 const PEER_QUEUE_CAP: usize = 96;
 const MIC_ORIGIN_TTL: Duration = Duration::from_millis(4000);
+const TRIGGER_CONFIRM_TTL: Duration = Duration::from_secs(6);
+const DIALOG_MAX_TTL: Duration = Duration::from_secs(180);
 
 fn apply_gain_db(pcm: &mut [u8], db: i32) {
     if db == 0 || pcm.len() < 2 {
@@ -491,6 +493,9 @@ pub struct Hub {
     dialog_target: RwLock<Option<OutputTarget>>,
     active_music: RwLock<MusicSelection>,
     in_dialog: AtomicBool,
+    dialog_confirmed: AtomicBool,
+    dialog_started_at: RwLock<Option<Instant>>,
+    dialog_generation: AtomicU64,
     music_playing: AtomicBool,
     pub bridge_connected: AtomicBool,
     core_clock_delta_us: AtomicI64,
@@ -512,6 +517,9 @@ impl Hub {
             dialog_target: RwLock::new(None),
             active_music: RwLock::new(MusicSelection::default()),
             in_dialog: AtomicBool::new(false),
+            dialog_confirmed: AtomicBool::new(false),
+            dialog_started_at: RwLock::new(None),
+            dialog_generation: AtomicU64::new(0),
             music_playing: AtomicBool::new(false),
             bridge_connected: AtomicBool::new(false),
             core_clock_delta_us: AtomicI64::new(0),
@@ -660,8 +668,12 @@ impl Hub {
     }
 
     pub fn set_core_tx(&self, tx: Option<mpsc::Sender<(u8, Vec<u8>)>>) {
-        self.bridge_connected.store(tx.is_some(), Ordering::Release);
+        let connected = tx.is_some();
+        self.bridge_connected.store(connected, Ordering::Release);
         *self.core_tx.write().unwrap() = tx;
+        if !connected {
+            self.force_end_dialog(true);
+        }
     }
 
     pub fn send_core_audio(&self, frame: Vec<u8>) {
@@ -670,12 +682,13 @@ impl Hub {
         }
     }
 
-    pub fn send_core_control(&self, value: &Value) {
+    pub fn send_core_control(&self, value: &Value) -> bool {
         if let Ok(bytes) = serde_json::to_vec(value)
             && let Some(tx) = self.core_tx.read().unwrap().clone()
         {
-            let _ = tx.try_send((MSG_CONTROL, bytes));
+            return tx.try_send((MSG_CONTROL, bytes)).is_ok();
         }
+        false
     }
 
     pub fn settings(&self) -> PluginSettings {
@@ -1675,9 +1688,13 @@ impl Hub {
             }
         };
         if removed {
-            let mut active = self.active_dialog_node.write().unwrap();
-            if active.as_deref() == Some(handle.node_id.as_str()) {
-                *active = None;
+            let held_dialog = {
+                let active = self.active_dialog_node.read().unwrap();
+                active.as_deref() == Some(handle.node_id.as_str())
+            };
+            if held_dialog {
+                let _ = self.send_core_control(&json!({"type": "cancel", "reason": "клиент отключился"}));
+                self.force_end_dialog(true);
             }
         }
         self.ensure_active_music_valid();
@@ -1797,7 +1814,66 @@ impl Hub {
         }
     }
 
+    pub fn clear_dialog_stale_if_needed(&self) {
+        if !self.in_dialog.load(Ordering::Acquire) {
+            return;
+        }
+        let stale = {
+            let started = *self.dialog_started_at.read().unwrap();
+            let confirmed = self.dialog_confirmed.load(Ordering::Acquire);
+            match started {
+                Some(t) => {
+                    let elapsed = t.elapsed();
+                    (!confirmed && elapsed > TRIGGER_CONFIRM_TTL) || elapsed > DIALOG_MAX_TTL
+                }
+                None => true,
+            }
+        };
+        if stale {
+            eprintln!("audio-bridge: clearing stale dialog lock");
+            self.force_end_dialog(true);
+        }
+    }
+
+    pub fn force_end_dialog(&self, broadcast: bool) {
+        let was_active = self.in_dialog.swap(false, Ordering::AcqRel);
+        let had_owner = self.active_dialog_node.write().unwrap().take().is_some();
+        self.dialog_confirmed.store(false, Ordering::Release);
+        *self.dialog_started_at.write().unwrap() = None;
+        *self.dialog_target.write().unwrap() = None;
+        *self.mic_origin.write().unwrap() = None;
+        self.dialog_generation.fetch_add(1, Ordering::AcqRel);
+        if broadcast && (was_active || had_owner) {
+            self.broadcast_text_all(
+                &json!({
+                    "type": "state",
+                    "dialog": "ended",
+                    "busy": false,
+                    "active_node_id": Value::Null,
+                    "by_name": Value::Null,
+                })
+                .to_string(),
+            );
+        }
+    }
+
+    pub fn rollback_failed_trigger(&self, node_id: &str, dlg_gen: u64, err: String) {
+        let should_reset = self.dialog_generation.load(Ordering::Acquire) == dlg_gen
+            && !self.dialog_confirmed.load(Ordering::Acquire)
+            && self.active_dialog_node.read().unwrap().as_deref() == Some(node_id);
+        if should_reset {
+            self.force_end_dialog(true);
+            if !node_id.is_empty() {
+                self.send_text_to(
+                    node_id,
+                    json!({"type": "error", "message": err}).to_string(),
+                );
+            }
+        }
+    }
+
     pub fn mic_status_for(&self, node_id: &str) -> Value {
+        self.clear_dialog_stale_if_needed();
         let in_dialog = self.in_dialog.load(Ordering::Acquire);
         let (active_id, by_name) = self.active_dialog_holder_info();
         let busy_by_other = in_dialog && active_id.as_deref() != Some(node_id);
@@ -1836,6 +1912,7 @@ impl Hub {
     }
 
     pub fn record_trigger_origin(&self, node_id: &str, explicit: Option<ReplyTarget>) -> Option<OutputTarget> {
+        self.clear_dialog_stale_if_needed();
         let fallback = {
             let nodes = self.nodes.read().unwrap();
             let node = nodes.iter().find(|n| n.id == node_id && n.enabled && n.allow_mic)?;
@@ -1846,6 +1923,14 @@ impl Hub {
                 .and_then(|p| p.reply_override.clone())
                 .unwrap_or_else(|| node.default_reply.clone())
         };
+        if self.core_tx.read().unwrap().is_none() {
+            self.send_text_to(
+                node_id,
+                json!({"type": "error", "message": "Нет связи с ядром колонки."}).to_string(),
+            );
+            return None;
+        }
+        let dlg_gen: u64;
         let busy_holder: Option<(String, String)> = {
             let mut active = self.active_dialog_node.write().unwrap();
             if self.in_dialog.load(Ordering::Acquire) && active.as_deref() != Some(node_id) {
@@ -1859,9 +1944,13 @@ impl Hub {
                         self.station_name.read().unwrap().clone(),
                     ),
                 };
+                dlg_gen = 0;
                 Some((by_id, by_name))
             } else {
                 *active = Some(node_id.to_string());
+                self.dialog_confirmed.store(false, Ordering::Release);
+                *self.dialog_started_at.write().unwrap() = Some(Instant::now());
+                dlg_gen = self.dialog_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                 self.in_dialog.store(true, Ordering::Release);
                 None
             }
@@ -1882,16 +1971,25 @@ impl Hub {
         });
         let voice_flags = self.flags_for_target(&output);
         let music_flags = self.music_route_flags();
-        self.send_core_control(&json!({
+        let _ = self.send_core_control(&json!({
             "type": "mic_route",
             "voice": voice_flags.to_json(),
             "music": music_flags.to_json(),
         }));
-        self.send_core_control(&json!({"type": "trigger", "source": "удалённый микрофон"}));
+        if !self.send_core_control(&json!({
+            "type": "trigger",
+            "source": "удалённый микрофон",
+            "node_id": node_id,
+            "gen": dlg_gen,
+        })) {
+            self.rollback_failed_trigger(node_id, dlg_gen, "Не удалось отправить активацию ядру колонки.".into());
+            return None;
+        }
         Some(output)
     }
 
     pub fn in_dialog(&self) -> bool {
+        self.clear_dialog_stale_if_needed();
         self.in_dialog.load(Ordering::Acquire)
     }
 
@@ -1904,6 +2002,7 @@ impl Hub {
     }
 
     pub fn request_cancel(&self, node_id: &str) -> bool {
+        self.clear_dialog_stale_if_needed();
         let allowed = self
             .nodes
             .read()
@@ -1914,7 +2013,7 @@ impl Hub {
             return false;
         }
         {
-            let mut active = self.active_dialog_node.write().unwrap();
+            let active = self.active_dialog_node.read().unwrap();
             if let Some(other) = active.as_deref()
                 && other != node_id
             {
@@ -1929,11 +2028,9 @@ impl Hub {
                 );
                 return false;
             }
-            if active.as_deref() == Some(node_id) {
-                *active = None;
-            }
         }
-        self.send_core_control(&json!({"type": "cancel", "reason": "удалённая кнопка"}));
+        let _ = self.send_core_control(&json!({"type": "cancel", "reason": "удалённая кнопка"}));
+        self.force_end_dialog(true);
         true
     }
 
@@ -1995,13 +2092,19 @@ impl Hub {
         if matches!(source, "ready" | "after_reply" | "interrupt" | "resume")
             && self.in_dialog.load(Ordering::Acquire)
         {
+            self.dialog_confirmed.store(true, Ordering::Release);
+            *self.dialog_started_at.write().unwrap() = Some(Instant::now());
             return;
         }
         self.in_dialog.store(true, Ordering::Release);
+        self.dialog_confirmed.store(true, Ordering::Release);
+        *self.dialog_started_at.write().unwrap() = Some(Instant::now());
         if source != "удалённый микрофон" {
             *self.active_dialog_node.write().unwrap() = None;
             *self.mic_origin.write().unwrap() = None;
+            *self.dialog_target.write().unwrap() = None;
             self.ensure_local_in_output();
+            return;
         }
         let next = self.mic_origin.read().unwrap().as_ref().and_then(|m| {
             if m.at.elapsed() <= MIC_ORIGIN_TTL || source == "удалённый микрофон" {
@@ -2014,9 +2117,7 @@ impl Hub {
     }
 
     pub fn on_dialog_end(&self) {
-        self.in_dialog.store(false, Ordering::Release);
-        *self.active_dialog_node.write().unwrap() = None;
-        *self.dialog_target.write().unwrap() = None;
+        self.force_end_dialog(false);
     }
 
     pub fn on_music_from_dialog(&self) {
@@ -2213,6 +2314,8 @@ mod tests {
         })));
         let pc = hub.authenticate("tok-pc-busy-1234").unwrap();
         let lt = hub.authenticate("tok-lt-busy-5678").unwrap();
+        let (core_tx, _core_rx) = mpsc::channel(16);
+        hub.set_core_tx(Some(core_tx));
         let p_pc = hub.register_peer(&pc.id, "127.0.0.1".into());
         let mut p_lt = hub.register_peer(&lt.id, "127.0.0.1".into());
         while p_lt.rx.try_recv().is_ok() {}
@@ -2251,7 +2354,33 @@ mod tests {
         assert!(hub.record_trigger_origin(&lt.id, None).is_some());
         assert_eq!(hub.active_dialog_node_id().as_deref(), Some(lt.id.as_str()));
 
+        // Cancel immediately clears both owner and in_dialog so next node is never stuck.
+        assert!(hub.request_cancel(&lt.id));
+        assert!(!hub.in_dialog());
+        assert!(hub.active_dialog_node_id().is_none());
+        assert_eq!(hub.mic_status_for(&pc.id)["available"], true);
+
+        // Failed RPC rollback clears lock without blocking other nodes.
+        assert!(hub.record_trigger_origin(&pc.id, None).is_some());
+        let dlg_gen = hub.dialog_generation.load(Ordering::Acquire);
+        hub.rollback_failed_trigger(&pc.id, dlg_gen, "core error".into());
+        assert!(!hub.in_dialog());
+        assert!(hub.active_dialog_node_id().is_none());
+        assert_eq!(hub.mic_status_for(&lt.id)["available"], true);
+
+        // Disconnect of active dialog holder clears in_dialog immediately.
+        assert!(hub.record_trigger_origin(&pc.id, None).is_some());
         hub.unregister_peer(&p_pc);
+        assert!(!hub.in_dialog());
+        assert!(hub.active_dialog_node_id().is_none());
+        assert_eq!(hub.mic_status_for(&lt.id)["available"], true);
+
+        // Core disconnect clears any stuck dialog lock.
+        assert!(hub.record_trigger_origin(&lt.id, None).is_some());
+        hub.set_core_tx(None);
+        assert!(!hub.in_dialog());
+        assert!(hub.active_dialog_node_id().is_none());
+
         hub.unregister_peer(&p_lt);
     }
 

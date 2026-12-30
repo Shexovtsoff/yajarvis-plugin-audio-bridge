@@ -179,7 +179,7 @@ pub async fn run_core_bridge(
         hub.set_core_tx(Some(tx));
         hub.push_core_defaults();
 
-        // Подтянуть актуальный снимок дома один раз при подключении.
+        // Подтянуть актуальный снимок дома и фактический статус диалога ядра один раз при подключении.
         {
             let h = host.clone();
             let hub_init = hub.clone();
@@ -189,6 +189,17 @@ pub async fn run_core_bridge(
                         hub_init.set_station_name(name);
                     }
                     hub_init.set_house_snapshot(Some(house));
+                }
+                if let Ok(st) = h.call("audio.tap.status", Value::Null, Duration::from_secs(2)).await
+                    && st["in_dialog"].as_bool() == Some(false)
+                {
+                    {
+                        let mut r = routes().lock().unwrap_or_else(|e| e.into_inner());
+                        r.in_dialog = false;
+                        r.mic_voice = None;
+                        r.mic_music = None;
+                    }
+                    hub_init.force_end_dialog(true);
                 }
             });
         }
@@ -321,6 +332,12 @@ pub async fn run_core_bridge(
         }
 
         writer_task.abort();
+        {
+            let mut r = routes().lock().unwrap_or_else(|e| e.into_inner());
+            r.in_dialog = false;
+            r.mic_voice = None;
+            r.mic_music = None;
+        }
         hub.set_core_tx(None);
         hub.set_house_snapshot(None);
         if *shutdown.borrow() {
@@ -371,16 +388,48 @@ fn handle_outbound_control(hub: &Arc<Hub>, host: &HostLink, payload: &[u8]) {
         }
         "trigger" => {
             let h = host.clone();
-            let p = v.clone();
+            let hub = hub.clone();
+            let node_id = v["node_id"].as_str().unwrap_or("").to_owned();
+            let dlg_gen = v["gen"].as_u64().unwrap_or(0);
+            let mut payload = v.clone();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("node_id");
+                obj.remove("gen");
+            }
             tokio::spawn(async move {
-                let _ = h.call("audio.tap.trigger", p, Duration::from_secs(3)).await;
+                if let Err(err) = h.call("audio.tap.trigger", payload, Duration::from_secs(3)).await {
+                    eprintln!("audio-bridge: audio.tap.trigger failed: {err}");
+                    {
+                        let mut r = routes().lock().unwrap_or_else(|e| e.into_inner());
+                        r.in_dialog = false;
+                        r.mic_voice = None;
+                        r.mic_music = None;
+                    }
+                    push_routes(&h);
+                    if dlg_gen > 0 {
+                        hub.rollback_failed_trigger(
+                            &node_id,
+                            dlg_gen,
+                            format!("Ядро отклонило активацию: {err}"),
+                        );
+                    }
+                }
             });
         }
         "cancel" => {
+            {
+                let mut r = routes().lock().unwrap_or_else(|e| e.into_inner());
+                r.in_dialog = false;
+                r.mic_voice = None;
+                r.mic_music = None;
+            }
+            push_routes(host);
             let h = host.clone();
             let p = v.clone();
             tokio::spawn(async move {
-                let _ = h.call("audio.tap.cancel", p, Duration::from_secs(3)).await;
+                if let Err(err) = h.call("audio.tap.cancel", p, Duration::from_secs(3)).await {
+                    eprintln!("audio-bridge: audio.tap.cancel failed: {err}");
+                }
             });
         }
         "media" => {

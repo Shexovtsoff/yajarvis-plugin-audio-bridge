@@ -28,6 +28,7 @@
 ## Клиенты
 
 - **Windows:** **[Yajarvis Hub](https://github.com/Shexovtsoff/yajarvis-bridge-pc)** — готовый установщик в [Releases](https://github.com/Shexovtsoff/yajarvis-bridge-pc/releases/latest) (`YajarvisHub-Setup-*.exe`).
+- **Android:** **[Yajarvis Hub](https://github.com/Shexovtsoff/yajarvis-hub)** — готовый APK в [Releases](https://github.com/Shexovtsoff/yajarvis-hub/releases/latest) (`yajarvis-hub-v*.apk`).
 - **Первое подключение:**
   1. Установите плагин на колонку и откройте **Плагины → Аудиомост**.
   2. Нажмите **«Создать ключ»** и добавьте строку в таблицу **«Виртуальные колонки»**.

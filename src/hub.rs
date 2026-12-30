@@ -2314,7 +2314,7 @@ mod tests {
         })));
         let pc = hub.authenticate("tok-pc-busy-1234").unwrap();
         let lt = hub.authenticate("tok-lt-busy-5678").unwrap();
-        let (core_tx, _core_rx) = mpsc::channel(16);
+        let (core_tx, mut core_rx) = mpsc::channel(64);
         hub.set_core_tx(Some(core_tx));
         let p_pc = hub.register_peer(&pc.id, "127.0.0.1".into());
         let mut p_lt = hub.register_peer(&lt.id, "127.0.0.1".into());
@@ -2376,6 +2376,7 @@ mod tests {
         assert_eq!(hub.mic_status_for(&lt.id)["available"], true);
 
         // Core disconnect clears any stuck dialog lock.
+        while core_rx.try_recv().is_ok() {}
         assert!(hub.record_trigger_origin(&lt.id, None).is_some());
         hub.set_core_tx(None);
         assert!(!hub.in_dialog());

@@ -5,12 +5,18 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag to attach android-arm64 build to (e.g. v0.5.1)"
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build-and-release:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout plugin
@@ -100,3 +106,67 @@ jobs:
               --title "audio-bridge $GITHUB_REF_NAME" \
               --generate-notes
           fi
+
+  # Отдельная задача: сбой сборки под Android не задерживает релиз arm64 и armv7.
+  android:
+    needs: build-and-release
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.build-and-release.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v4
+        with:
+          path: plugin
+
+      - name: Checkout YaJarvis SDK (v0.11.9)
+        uses: actions/checkout@v4
+        with:
+          repository: newfpv/YaJarvis
+          ref: v0.11.9
+          fetch-depth: 1
+          path: YaJarvis
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugin
+
+      - name: Build android-arm64 package
+        working-directory: plugin
+        shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME || env.ANDROID_NDK_LATEST_HOME }}
+        run: |
+          if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+            ANDROID_NDK_HOME="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+            export ANDROID_NDK_HOME
+          fi
+          echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          NDK_BIN="$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android23-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android23-clang"
+          cargo build --locked --release --target aarch64-linux-android
+          BIN="$(jq -r '.main' plugin.json)"
+          rm -rf dist/android-arm64 dist/jarvis-plugin-android-arm64.zip
+          mkdir -p dist/android-arm64
+          cp "target/aarch64-linux-android/release/$BIN" "dist/android-arm64/$BIN"
+          file "dist/android-arm64/$BIN"
+          file "dist/android-arm64/$BIN" | grep -q "ARM aarch64"
+          jq '.arch = "android-arm64"' plugin.json > dist/android-arm64/plugin.json
+          jq -e '.kind == "rust" and .api == 2 and .arch == "android-arm64"' dist/android-arm64/plugin.json >/dev/null
+          (cd dist/android-arm64 && zip -9 ../jarvis-plugin-android-arm64.zip "$BIN" plugin.json)
+          ls -lh dist/jarvis-plugin-android-arm64.zip
+
+      - name: Upload android-arm64 to release
+        working-directory: plugin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        shell: bash
+        run: gh release upload "$TAG" dist/jarvis-plugin-android-arm64.zip --clobber

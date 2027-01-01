@@ -65,6 +65,7 @@ pub const KIND_MUSIC: u8 = 0x02;
 #[allow(dead_code)]
 pub const KIND_CUE: u8 = 0x03;
 pub const KIND_MIC: u8 = 0x10;
+pub const KIND_MEDIA_IN: u8 = 0x11;
 
 pub const MSG_AUDIO: u8 = 0x01;
 pub const MSG_CONTROL: u8 = 0x02;
@@ -392,6 +393,7 @@ impl CueRoute {
 pub struct PluginSettings {
     pub ws_port: u16,
     pub lan_only: bool,
+    pub allow_media_in: bool,
     pub sync_buffer_ms: u16,
     pub mic_mode_default: MicMode,
     pub voice_route_default: OutputTarget,
@@ -404,6 +406,7 @@ impl Default for PluginSettings {
         Self {
             ws_port: 8095,
             lan_only: true,
+            allow_media_in: false,
             sync_buffer_ms: 260,
             mic_mode_default: MicMode::Jarvis,
             voice_route_default: OutputTarget::Station,
@@ -429,6 +432,9 @@ impl PluginSettings {
         }
         if let Some(lan) = map.get("lan_only").and_then(Value::as_bool) {
             s.lan_only = lan;
+        }
+        if let Some(allow) = map.get("allow_media_in").and_then(Value::as_bool) {
+            s.allow_media_in = allow;
         }
         if let Some(ms) = map.get("sync_buffer_ms").and_then(parse_num_i64) {
             s.sync_buffer_ms = ms.clamp(0, 600) as u16;
@@ -492,6 +498,7 @@ pub struct Hub {
     active_dialog_node: RwLock<Option<String>>,
     dialog_target: RwLock<Option<OutputTarget>>,
     active_music: RwLock<MusicSelection>,
+    media_in_node: RwLock<Option<String>>,
     in_dialog: AtomicBool,
     dialog_confirmed: AtomicBool,
     dialog_started_at: RwLock<Option<Instant>>,
@@ -516,6 +523,7 @@ impl Hub {
             active_dialog_node: RwLock::new(None),
             dialog_target: RwLock::new(None),
             active_music: RwLock::new(MusicSelection::default()),
+            media_in_node: RwLock::new(None),
             in_dialog: AtomicBool::new(false),
             dialog_confirmed: AtomicBool::new(false),
             dialog_started_at: RwLock::new(None),
@@ -2170,16 +2178,51 @@ impl Hub {
         CoreRouteFlags { local, bridge: !remote.is_empty(), sync_timed: false }
     }
 
+    pub fn set_media_in_node(&self, node_id: Option<String>) {
+        *self.media_in_node.write().unwrap() = node_id;
+    }
+
+    pub fn media_in_node_id(&self) -> Option<String> {
+        self.media_in_node.read().unwrap().clone()
+    }
+
+    pub fn ensure_speaker_audible_for_media_in(&self, sender_node_id: &str) {
+        if self.is_local_in_current_outputs() {
+            return;
+        }
+        let sel = self.active_music_selection();
+        let has_phys = self.has_physical_peers.load(Ordering::Acquire);
+        let house_has_active_peer = self
+            .house_snapshot
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|h| h.get("active_peers"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let peers = self.peers.read().unwrap();
+        let has_other_online_virtual = sel
+            .node_ids
+            .iter()
+            .any(|id| id != sender_node_id && peers.contains_key(id));
+        drop(peers);
+        if !has_other_online_virtual && !(has_phys && house_has_active_peer) {
+            self.ensure_local_in_output();
+        }
+    }
+
     pub fn forward_downstream_kind(&self, kind: StreamKind, msg: OutboundMsg) {
         let peer_ids = match kind {
             StreamKind::Music => {
                 let sel = self.active_music_selection();
+                let media_in_sender = self.media_in_node.read().unwrap().clone();
                 let nodes = self.nodes.read().unwrap();
                 let peers = self.peers.read().unwrap();
                 sel.node_ids
                     .into_iter()
                     .filter(|id| {
-                        peers.contains_key(id)
+                        media_in_sender.as_deref() != Some(id.as_str())
+                            && peers.contains_key(id)
                             && nodes.iter().any(|n| n.id == *id && n.enabled && n.allow_speaker)
                     })
                     .collect::<Vec<_>>()
@@ -2762,5 +2805,59 @@ mod tests {
         assert_eq!(snap["outputs"][0]["model"], "mini3pro");
         assert_eq!(snap["outputs"][1]["model"], "midi");
         assert_eq!(snap["output_order"], json!(want_order));
+    }
+
+    #[test]
+    fn media_in_frame_setting_and_echo_loop_guard() {
+        let settings_default = PluginSettings::from_map(&Map::new());
+        assert!(!settings_default.allow_media_in);
+        let settings_on = PluginSettings::from_map(&map_of(json!({"allow_media_in": true})));
+        assert!(settings_on.allow_media_in);
+
+        // 48 kHz stereo 20 ms frame (3840 bytes) with KIND_MEDIA_IN = 0x11
+        let mut raw = vec![0u8; HEADER_LEN + 3840];
+        raw[0] = KIND_MEDIA_IN;
+        raw[2] = 2;
+        raw[4..6].copy_from_slice(&48000u16.to_le_bytes());
+        raw[6..8].copy_from_slice(&7u16.to_le_bytes());
+        let decoded = decode_frame(&raw).expect("valid KIND_MEDIA_IN frame");
+        assert_eq!(decoded.kind, KIND_MEDIA_IN);
+        assert_eq!(decoded.channels, 2);
+        assert_eq!(decoded.rate, 48000);
+        assert_eq!(decoded.seq, 7);
+        assert_eq!(decoded.pcm.len(), 3840);
+
+        // Echo guard: sender node must NOT receive StreamKind::Music back while streaming.
+        let hub = Hub::new(settings_on);
+        hub.sync_nodes_from_settings(&map_of(json!({
+            "nodes": [
+                {"name": "ПК", "token": "tok-pc-media-1234", "enabled": true},
+                {"name": "Ноут", "token": "tok-lt-media-5678", "enabled": true}
+            ]
+        })));
+        let pc = hub.authenticate("tok-pc-media-1234").unwrap();
+        let lt = hub.authenticate("tok-lt-media-5678").unwrap();
+        let mut p_pc = hub.register_peer(&pc.id, "127.0.0.1".into());
+        let mut p_lt = hub.register_peer(&lt.id, "127.0.0.2".into());
+        while p_pc.rx.try_recv().is_ok() {}
+        while p_lt.rx.try_recv().is_ok() {}
+
+        hub.set_virtual_selection(false, false, vec![pc.id.clone(), lt.id.clone()]);
+        while p_pc.rx.try_recv().is_ok() {}
+        while p_lt.rx.try_recv().is_ok() {}
+        hub.set_media_in_node(Some(pc.id.clone()));
+        hub.forward_downstream_kind(StreamKind::Music, OutboundMsg::Binary(vec![KIND_MUSIC, 0, 2, 0, 0x80, 0xbb, 0, 0, 1, 2, 3, 4]));
+        assert!(p_pc.rx.try_recv().is_err(), "sender must not receive music back");
+        assert!(matches!(p_lt.rx.try_recv(), Ok(OutboundMsg::Binary(_))), "other virtual node still receives music");
+
+        // When only sender node was selected as output, ensure_speaker_audible_for_media_in restores local speaker.
+        hub.set_media_in_node(None);
+        hub.set_virtual_selection(false, false, vec![pc.id.clone()]);
+        assert!(!hub.is_local_in_current_outputs());
+        hub.ensure_speaker_audible_for_media_in(&pc.id);
+        assert!(hub.is_local_in_current_outputs());
+
+        hub.unregister_peer(&p_pc);
+        hub.unregister_peer(&p_lt);
     }
 }

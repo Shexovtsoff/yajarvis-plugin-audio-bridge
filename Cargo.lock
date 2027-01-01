@@ -4,12 +4,14 @@ version = 4
 
 [[package]]
 name = "audio-bridge"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
+ "base64",
  "futures-util",
  "getrandom",
  "hex",
  "jarvis-plugin-sdk",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

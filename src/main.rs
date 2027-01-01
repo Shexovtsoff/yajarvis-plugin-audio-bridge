@@ -3,9 +3,11 @@
 
 mod bridge_io;
 mod hub;
+mod media_player;
 mod ws;
 
 use hub::{Hub, PluginSettings, generate_token};
+use media_player::MediaPlayer;
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
 use std::sync::{Arc, Mutex, atomic::Ordering};
 use tokio::sync::watch;
@@ -17,6 +19,7 @@ struct ServerHandle {
 
 struct AudioBridgePlugin {
     hub: Arc<Hub>,
+    media: Arc<MediaPlayer>,
     host: process::HostLink,
     bridge_stop: Mutex<Option<watch::Sender<bool>>>,
     ws_server: Mutex<Option<ServerHandle>>,
@@ -33,8 +36,9 @@ impl AudioBridgePlugin {
         }
         let (tx, rx) = watch::channel(false);
         let hub = self.hub.clone();
+        let media = self.media.clone();
         tokio::spawn(async move {
-            ws::run_ws_server(hub, port, rx).await;
+            ws::run_ws_server(hub, media, port, rx).await;
         });
         *guard = Some(ServerHandle { port, stop: tx });
     }
@@ -273,6 +277,14 @@ impl Plugin for AudioBridgePlugin {
                     if !virt_items.is_empty() {
                         blocks.push(json!({ "type": "list", "items": virt_items }));
                     }
+                    if self.media.is_active() {
+                        blocks.push(json!({
+                            "type": "stat",
+                            "value": self.media.active_title(),
+                            "label": "приём звука (плеер)",
+                            "tone": "ok"
+                        }));
+                    }
                     Ok(json!({
                         "title": "Аудиомост",
                         "badge": if online_virt > 0 { format!("{online_virt} в сети") } else { "Нет".into() },
@@ -301,6 +313,13 @@ impl Plugin for AudioBridgePlugin {
                     let plan = self.hub.plan_virtual_request(&params, None)?;
                     Ok(self.hub.commit_virtual_selection(plan))
                 }
+                "volume" => {
+                    if let Some(v) = params["v"].as_f64() {
+                        self.media.set_gain_unit(v as f32);
+                    }
+                    Ok(Value::Null)
+                }
+                "music" => Ok(self.media.handle_music_rpc(&params)),
                 "tool" => self.handle_tool(params),
                 _ => Ok(Value::Null),
             }
@@ -308,14 +327,23 @@ impl Plugin for AudioBridgePlugin {
     }
 
     fn configure(&self, settings: Map<String, Value>) {
+        let prev_allow = self.hub.settings().allow_media_in;
         let next = PluginSettings::from_map(&settings);
         let port = next.ws_port;
+        let next_allow = next.allow_media_in;
         self.hub.update_settings(next);
         self.hub.sync_nodes_from_settings(&settings);
+        if !next_allow {
+            self.media.stop(true, Some("disabled"));
+        }
+        if prev_allow != next_allow {
+            self.media.broadcast_status();
+        }
         self.start_ws(port);
     }
 
     fn stop(&self) {
+        self.media.stop(false, None);
         if let Some(tx) = self.bridge_stop.lock().unwrap().take() {
             let _ = tx.send(true);
         }
@@ -338,8 +366,11 @@ async fn main() -> std::io::Result<()> {
         let port = settings.ws_port;
         let hub = Arc::new(Hub::new(settings));
         hub.sync_nodes_from_settings(&init.settings);
+        let data_dir = std::env::current_dir().unwrap_or_default();
+        let media = Arc::new(MediaPlayer::new(host.clone(), hub.clone(), data_dir));
         let plugin = Box::new(AudioBridgePlugin {
             hub,
+            media,
             host,
             bridge_stop: Mutex::new(None),
             ws_server: Mutex::new(None),

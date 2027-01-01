@@ -1,7 +1,8 @@
 //! WebSocket-сервер и лёгкий `/health` плагина аудиомоста (LAN-only по умолчанию).
 //! Плагин отвечает исключительно за виртуальные устройства, не трогая физическую стереопару.
 
-use crate::hub::{Hub, KIND_MIC, MicMode, OutboundMsg, ReplyTarget, decode_frame};
+use crate::hub::{Hub, KIND_MEDIA_IN, KIND_MIC, MicMode, OutboundMsg, ReplyTarget, decode_frame};
+use crate::media_player::MediaPlayer;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
@@ -70,7 +71,12 @@ fn error_response(status: StatusCode, body: &'static str) -> ErrorResponse {
         .unwrap()
 }
 
-pub async fn run_ws_server(hub: Arc<Hub>, port: u16, mut shutdown: watch::Receiver<bool>) {
+pub async fn run_ws_server(
+    hub: Arc<Hub>,
+    media: Arc<MediaPlayer>,
+    port: u16,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = match TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -96,8 +102,9 @@ pub async fn run_ws_server(hub: Arc<Hub>, port: u16, mut shutdown: watch::Receiv
             continue;
         }
         let hub_conn = hub.clone();
+        let media_conn = media.clone();
         tokio::spawn(async move {
-            handle_tcp(stream, peer, hub_conn, port).await;
+            handle_tcp(stream, peer, hub_conn, media_conn, port).await;
         });
     }
 }
@@ -120,7 +127,13 @@ async fn is_health_probe(stream: &TcpStream) -> bool {
     is_get_health && !is_upgrade
 }
 
-async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>, port: u16) {
+async fn handle_tcp(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    hub: Arc<Hub>,
+    media: Arc<MediaPlayer>,
+    port: u16,
+) {
     if is_health_probe(&stream).await {
         let s = hub.settings();
         let body = json!({
@@ -132,6 +145,8 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>, port
             "connected_nodes": hub.connected_count(),
             "mic_mode_default": s.mic_mode_default.as_wire(),
             "sync_buffer_ms": s.sync_buffer_ms,
+            "allow_media_in": s.allow_media_in,
+            "media_in": media.status_json(),
         })
         .to_string();
         let resp = format!(
@@ -197,6 +212,8 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>, port
         "in_dialog": hub.in_dialog(),
         "busy": hub.in_dialog(),
         "active_dialog_node": hub.active_dialog_node_id(),
+        "allow_media_in": s.allow_media_in,
+        "media_in": media.status_json(),
         "outputs": hub.outputs_snapshot(),
         "audio": {
             "voice_format": "pcm_s16le",
@@ -260,6 +277,8 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>, port
                 };
                 if frame.kind == KIND_MIC && frame.channels == 1 && frame.rate == 16000 {
                     let _ = hub.on_mic_frame(&node_id, frame.flags, raw.to_vec());
+                } else if frame.kind == KIND_MEDIA_IN {
+                    media.push_frame(&node_id, frame.rate, frame.channels, frame.pcm);
                 }
             }
             Message::Text(text) => {
@@ -289,6 +308,22 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>, port
                         if let Some(action) = v["action"].as_str() {
                             let _ = hub.request_media(&node_id, action);
                         }
+                    }
+                    "media_in_start" => {
+                        let title = v["title"].as_str().unwrap_or("").to_string();
+                        let artist = v["artist"].as_str().unwrap_or("Аудиомост").to_string();
+                        if let Err(err) = media.start(&node_id, &node.name, title, artist) {
+                            hub.send_text_to(
+                                &node_id,
+                                json!({"type": "error", "message": err}).to_string(),
+                            );
+                        }
+                    }
+                    "media_in_meta" => {
+                        media.update_meta(&node_id, v["title"].as_str(), v["artist"].as_str());
+                    }
+                    "media_in_stop" => {
+                        media.stop_if_node(&node_id);
                     }
                     "set_output" => {
                         if hub.has_house_snapshot() {
@@ -349,5 +384,6 @@ async fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, hub: Arc<Hub>, port
     }
 
     writer.abort();
+    media.stop_if_node(&node_id);
     hub.unregister_peer(&handle);
 }

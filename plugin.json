@@ -1,7 +1,7 @@
 {
   "id": "audio-bridge",
   "name": "Аудиомост",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Виртуальные колонки и удалённые микрофоны по локальной сети с синхронизацией звука и голосовым переключением.",
   "author": "Shexovtsoff",
   "kind": "rust",
@@ -13,8 +13,8 @@
   "icon": "mic",
   "min_core": "0.11.5",
   "reboot_on_update": false,
-  "provides": ["events", "audio_tap", "audio_outputs"],
-  "permissions": ["audio.tap"],
+  "provides": ["events", "audio_tap", "audio_outputs", "music"],
+  "permissions": ["audio.tap", "music.pcm"],
   "widgets": [
     {
       "id": "devices",
@@ -38,6 +38,13 @@
       "type": "bool",
       "default": true,
       "hint": "Разрешать подключения только из локальной домашней сети."
+    },
+    {
+      "key": "allow_media_in",
+      "label": "Приём звука с клиентов (режим плеера)",
+      "type": "bool",
+      "default": false,
+      "hint": "Разрешает ПК и другим клиентам аудиомоста транслировать музыку и системный звук на колонку как встроенный плеер (стерео 48 кГц, мультирум и стереопара работают автоматически)."
     },
     {
       "key": "sync_buffer_ms",
